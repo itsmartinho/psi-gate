@@ -28,6 +28,78 @@ def _write_proc(
 
 
 class PsiGateTests(unittest.TestCase):
+    def test_bad_field_does_not_hide_pressure_or_low_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write_proc(root, cpu="some avg10=unavailable avg60=65 total=unknown\n",
+                        memory="some avg10=54 avg60=NaN\n", mem_avail_kb=1024, loadavg="")
+            snap = psi_gate.read_pressure_snapshot(root)
+            self.assertEqual(snap["cpu_some_60"], 65.0)
+            self.assertEqual(snap["mem_some_10"], 54.0)
+            self.assertEqual(snap["mem_avail_mb"], 1.0)
+            ok, reasons = psi_gate.evaluate_gate(snap)
+            self.assertFalse(ok)
+            self.assertEqual(len(reasons), 3)
+
+    def test_empty_files_and_nonfinite_values_are_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write_proc(root, cpu="some avg10=NaN avg60=inf\n", memory="", io="", loadavg="")
+            (root / "meminfo").write_text("MemAvailable:\n", encoding="utf-8")
+            snap = psi_gate.read_pressure_snapshot(root)
+            self.assertFalse(snap["readable"])
+            self.assertTrue(psi_gate.evaluate_gate(snap)[0])
+            json.dumps(snap, allow_nan=False)
+
+    def test_event_log_never_exceeds_byte_limit_or_cuts_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.object(psi_gate, "MAX_LOG_BYTES", 512):
+            log = pathlib.Path(td) / "events.jsonl"
+            log.write_bytes(b" " * 512)
+            for n in range(12):
+                psi_gate._log_event("waited_pass", n, ["\u2603" * 8], ["job", "hidden-argument"], log)
+                self.assertLessEqual(log.stat().st_size, 512)
+                records = [json.loads(line) for line in log.read_bytes().splitlines()]
+                self.assertEqual(records[-1]["waited_sec"], n)
+                self.assertNotIn("hidden-argument", log.read_text(encoding="utf-8"))
+            self.assertGreater(len(records), 1)
+
+    def test_partial_event_and_oversize_event(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch.object(psi_gate, "MAX_LOG_BYTES", 512):
+            log = pathlib.Path(td) / "events.jsonl"
+            log.write_bytes(b'{"previous":true}\n{"broken":')
+            psi_gate._log_event("timeout_fail", 1, [], ["job"], log)
+            rows = [json.loads(row) for row in log.read_bytes().splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(rows[0]["previous"])
+            self.assertEqual(rows[1]["action"], "timeout_fail")
+            saved = log.read_bytes()
+            psi_gate._log_event("timeout_fail", 1, ["x" * 512], ["job"], log)
+            self.assertEqual(saved, log.read_bytes())
+
+    @unittest.skipIf(psi_gate.fcntl is None, "Requires Linux file locks")
+    def test_permissions_symlinks_and_lock_contention(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "events.jsonl"
+            psi_gate._log_event("timeout_skip", 1, [], ["job"], log)
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+            saved = log.read_bytes()
+            link = log.with_name("link")
+            link.symlink_to(log)
+            psi_gate._log_event("timeout_skip", 2, [], ["job"], link)
+            with log.open("rb") as owner:
+                psi_gate.fcntl.flock(owner, psi_gate.fcntl.LOCK_EX)
+                psi_gate._log_event("timeout_skip", 3, [], ["job"], log)
+            self.assertEqual(saved, log.read_bytes())
+
+    def test_invalid_budget_is_rejected_before_launch(self) -> None:
+        with patch("sys.stderr"), patch.object(psi_gate.subprocess, "call") as launch:
+            for arg in ("nan", "inf", "-1"):
+                with self.subTest(arg=arg):
+                    with self.assertRaises(SystemExit) as result:
+                        psi_gate.main(["--max-wait", arg, "--", "test-job"])
+                    self.assertEqual(result.exception.code, 2)
+            launch.assert_not_called()
+
     def test_idle_system_passes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

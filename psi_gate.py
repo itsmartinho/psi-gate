@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -34,6 +35,20 @@ DEFAULT_LOG_PATH = Path(
 MAX_LOG_BYTES = 1024 * 1024  # 1 MiB
 
 
+def _read_lines(path: Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return []
+
+
+def _nonnegative(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("Expected a finite nonnegative number")
+    return value
+
+
 def read_pressure_snapshot(proc_root: Path = Path("/proc")) -> dict[str, Any]:
     """Read Linux PSI, load average, and MemAvailable from procfs."""
     snap: dict[str, Any] = {
@@ -47,35 +62,38 @@ def read_pressure_snapshot(proc_root: Path = Path("/proc")) -> dict[str, Any]:
         "load1": 0.0,
         "mem_avail_mb": 8192.0,
     }
-    try:
-        for key, fn in (("cpu", "pressure/cpu"), ("mem", "pressure/memory"), ("io", "pressure/io")):
-            p = proc_root / fn
-            if p.is_file():
-                snap["readable"] = True
-                for ln in p.read_text(encoding="utf-8").splitlines():
-                    parts = ln.split()
-                    if not parts:
-                        continue
-                    kv = {k: float(v) for tok in parts[1:] if "=" in tok for k, v in [tok.split("=", 1)]}
-                    if parts[0] == "some":
-                        snap[f"{key}_some_10"] = kv.get("avg10", 0.0)
-                        if key == "cpu":
-                            snap["cpu_some_60"] = kv.get("avg60", 0.0)
-                    elif parts[0] == "full" and key in ("mem", "io"):
-                        snap[f"{key}_full_10"] = kv.get("avg10", 0.0)
-        la = proc_root / "loadavg"
-        if la.is_file():
-            snap["load1"] = float(la.read_text(encoding="utf-8").split()[0])
-        mi = proc_root / "meminfo"
-        if mi.is_file():
-            for ln in mi.read_text(encoding="utf-8").splitlines():
-                if ln.startswith("MemAvailable:"):
-                    snap["mem_avail_mb"] = round(int(ln.split()[1]) / 1024.0, 1)
-                    break
-    except OSError:
-        pass
-    except ValueError:
-        pass
+    for key, fn in (("cpu", "cpu"), ("mem", "memory"), ("io", "io")):
+        for line in _read_lines(proc_root / "pressure" / fn):
+            fields = line.split()
+            if not fields:
+                continue
+            for field in fields[1:]:
+                avg, _, raw = field.partition("=")
+                metric = f"{key}_{fields[0]}_{avg.removeprefix('avg')}"
+                if avg not in ("avg10", "avg60") or metric not in snap:
+                    continue
+                try:
+                    value = _nonnegative(raw)
+                except ValueError:
+                    continue
+                if value <= 100:
+                    snap[metric] = value
+                    snap["readable"] = True
+
+    load = _read_lines(proc_root / "loadavg")
+    if load and load[0].split():
+        try:
+            snap["load1"] = _nonnegative(load[0].split()[0])
+        except ValueError:
+            pass
+    for line in _read_lines(proc_root / "meminfo"):
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] == "MemAvailable:":
+            try:
+                snap["mem_avail_mb"] = round(_nonnegative(fields[1]) / 1024.0, 1)
+            except ValueError:
+                continue
+            break
     return snap
 
 
@@ -136,19 +154,30 @@ def _log_event(
             "reasons": reasons,
             "cmd": Path(cmd[0]).name if cmd else "",
         }
+        line = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")
+        if len(line) > MAX_LOG_BYTES:
+            return
         flags = os.O_CREAT | os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(log_path, flags, 0o600)
-        with os.fdopen(fd, "a+", encoding="utf-8", errors="replace") as fh:
+        with os.fdopen(fd, "a+b") as fh:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if hasattr(os, "fchmod"):
                 os.fchmod(fd, 0o600)
-            if os.fstat(fd).st_size > MAX_LOG_BYTES:
+            size = os.fstat(fd).st_size
+            overflow = size + len(line) - MAX_LOG_BYTES
+            if size:
+                fh.seek(size - 1)
+            if overflow > 0 or (size and fh.read(1) != b"\n"):
+                # Read only a bounded tail, dropping a partial first or last record.
+                fh.seek(max(0, overflow - 1))
+                tail = fh.read(MAX_LOG_BYTES + 1)
+                if overflow > 0:
+                    tail = tail.partition(b"\n")[2]
                 fh.seek(0)
-                lines = fh.read().splitlines()[-500:]
                 fh.truncate(0)
-                fh.write("\n".join(lines) + "\n")
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                fh.writelines(row for row in tail.splitlines(keepends=True)[-500:] if row.endswith(b"\n"))
+            fh.write(line)
     except OSError:
         pass
 
@@ -175,14 +204,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check", action="store_true", help="Check pressure once and exit 0 (pass) or 1 (busy)")
     ap.add_argument("--json", action="store_true", help="Emit JSON output in --check mode")
     ap.add_argument("--proc-root", type=Path, default=Path("/proc"), help="Override /proc path (useful for testing)")
-    ap.add_argument("--max-wait", type=float, default=180.0, help="Max seconds to wait before --on-timeout")
+    ap.add_argument("--max-wait", type=_nonnegative, default=180.0, help="Max seconds to wait before --on-timeout")
     ap.add_argument("--on-timeout", choices=("run-degraded", "skip", "fail"), default="run-degraded")
-    ap.add_argument("--cpu-max", type=float, default=40.0)
-    ap.add_argument("--cpu60-max", type=float, default=35.0)
-    ap.add_argument("--mem-max", type=float, default=15.0)
-    ap.add_argument("--io-max", type=float, default=30.0)
-    ap.add_argument("--min-avail-mb", type=float, default=1536.0)
-    ap.add_argument("--load-max", type=float, default=3.5)
+    ap.add_argument("--cpu-max", type=_nonnegative, default=40.0)
+    ap.add_argument("--cpu60-max", type=_nonnegative, default=35.0)
+    ap.add_argument("--mem-max", type=_nonnegative, default=15.0)
+    ap.add_argument("--io-max", type=_nonnegative, default=30.0)
+    ap.add_argument("--min-avail-mb", type=_nonnegative, default=1536.0)
+    ap.add_argument("--load-max", type=_nonnegative, default=3.5)
     args = ap.parse_args(raw)
 
     def check_once() -> tuple[dict[str, Any], bool, list[str]]:
